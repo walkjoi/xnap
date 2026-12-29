@@ -1,7 +1,26 @@
 # Plan: reliable scroll stitching
 
-Status: draft 2, revised after an independent review. Nothing here is implemented.
-All numbers are from synthetic pages, not real app recordings.
+Status: implemented on the branch `reliable-scroll-stitching`, except for the recordings of real apps.
+The plan below is kept as written; this section says how it turned out. `DESIGN.md` describes the code.
+
+## Outcome
+
+- **Wrong stitches.** The old matcher placed about 28% of the test pairs wrongly (1,215 of 4,400). The
+  new one placed 1 of about 100,000 wrongly, on pages it had not been tuned on: a sidebar scrolling
+  alone beside an almost empty page. So the exit criterion of zero was missed, narrowly.
+- **Fewer matches in small regions.** Short lists in a 400x300 region: about 85% of reachable
+  frames are placed, against all of them before. This misses the criterion "no fewer than today"; it
+  is the price of not trusting a single line of text. Movements up to half of a normal region
+  are placed at least 98% of the time.
+- **Checked with real rendering**: WebKit pages (article, sticky header with sidebar and footer, table,
+  cards, code) were reproduced at the right height with no frame misplaced.
+- **Not checked**: live ScreenCaptureKit capture, Auto-Scroll in real apps, dropped-frame rate on a 5K
+  region, and recordings of Safari, Chrome, VS Code, Slack and Terminal. The recorder and replay test
+  exist for this.
+- **Dropped: the `hint` and the wheel-event experiment.** At the end of a page a step moves less than
+  expected, so a hint would pick a wrong one of several equal offsets, which is what this work prevents.
+- **Changed**: tests that failed were fixed in the same commit instead of using `withKnownIssue`, and
+  everything is on one branch instead of one pull request per phase.
 
 ## Goal
 

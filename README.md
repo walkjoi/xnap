@@ -40,6 +40,7 @@ You need macOS 14 or later and Swift 6 (the Command Line Tools are enough; Xcode
 make app        # builds and signs build/Xnap.app (release, sandboxed)
 make run        # builds, then opens the app
 make test       # unit and rendering tests
+make verify     # thorough stitching tests, release build
 make bench      # stitcher performance, release build
 ```
 
