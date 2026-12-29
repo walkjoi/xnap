@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import CoreMedia
 import XnapCore
 
 /// One scrolling capture, from the selected region to the stitched image.
@@ -21,8 +22,11 @@ final class ScrollCaptureSession {
     private var pipeline: StitchingPipeline!
     private var stream: ScrollFrameStream!
     private var autoScrollTask: Task<Void, Never>?
+    private var autoScroll: AutoScrollController?
     private var latestOffset = 0
-    private var lostTrack = false
+    private var bandHeight: Int
+    /// Waits before warning that frames can't be placed, as single ones often are.
+    private var warningTask: Task<Void, Never>?
     private var isOver = false
 
     static var isRunning: Bool { current != nil }
@@ -43,16 +47,20 @@ final class ScrollCaptureSession {
         region = selection.rect
         scale = selection.scale
         self.completion = completion
+        bandHeight = Int(region.height * scale)
         model = ScrollHUDModel(savesToFile: destination == .file)
         model.scale = scale
         hud = ScrollHUDPanel(model: model)
         highlight = RegionHighlightWindow(screen: screen, region: region)
 
-        pipeline = StitchingPipeline(maxHeight: Preferences.shared.scrollMaxHeight) { [weak self] progress in
+        pipeline = StitchingPipeline(maxHeight: Preferences.shared.scrollMaxHeight,
+                                     framePixels: Int(region.width * scale) * bandHeight) { [weak self] progress in
             self?.handle(progress)
         }
         let pipeline = self.pipeline!
-        stream = ScrollFrameStream(queue: pipeline.queue) { frame in pipeline.process(frame) }
+        stream = ScrollFrameStream(queue: pipeline.queue) { frame, time in
+            pipeline.process(frame, capturedAt: time)
+        }
         stream.onStop = { [weak self] error in
             Task { @MainActor in
                 guard let self, !self.isOver else { return }
@@ -86,7 +94,7 @@ final class ScrollCaptureSession {
             // ⎋ and ⏎ are live already, so the session may have ended in the meantime.
             guard !isOver else { return }
             try await stream.start(filter: ScreenCapture.filter(for: display, in: content),
-                                   sourceRect: region, scale: scale)
+                                   sourceRect: region, scale: scale, framesPerSecond: pipeline.initialRate)
             // Ended while the stream was starting, before `cancel` could stop it.
             if isOver { await stream.stop() }
         } catch {
@@ -105,29 +113,48 @@ final class ScrollCaptureSession {
         guard !isOver || model.isFinishing else { return }
         model.heightPixels = progress.height
         if let preview = progress.preview { model.preview = preview }
+        if let rate = progress.slowerRate { stream.setFrameRate(rate) }
         latestOffset = progress.offset
+        bandHeight = progress.bandHeight
         switch progress.outcome {
         case .lostTrack:
-            lostTrack = true
-            model.say("Scrolled too far at once — scroll back up a little.", .warning)
+            warnSoon("Scrolled too far at once — scroll back up a little.")
         case .ambiguous:
-            lostTrack = true
-            model.say("Can't tell how far this moved — scroll back a little, then go slower.", .warning)
+            warnSoon("Can't tell how far this moved — scroll back up a little, then go slower.")
         case .scrolled:
-            if lostTrack || model.tone == .warning { model.say(defaultMessage) }
-            lostTrack = false
+            framePlaced(clearsAnyWarning: true)
+        case .unchanged:
+            framePlaced(clearsAnyWarning: false)
         case .limitReached:
             model.say("Maximum height reached (\(Preferences.shared.scrollMaxHeight.formatted()) px).", .warning)
             finish()
         case .sizeMismatch:
             model.say("The capture area changed size — press Done to keep what's captured.", .warning)
-        case .unchanged:
-            // Back exactly where the last matched frame was: that also ends "lost track".
-            if lostTrack { model.say(defaultMessage) }
-            lostTrack = false
         case .started:
             break
         }
+
+        let isPlaced = progress.outcome != .lostTrack && progress.outcome != .ambiguous
+        autoScroll?.bandHeight = bandHeight
+        autoScroll?.frame(offset: latestOffset, isPlaced: isPlaced, at: progress.capturedAt)
+    }
+
+    /// Warns unless a frame can be placed again within a moment. A timer, because a page at rest
+    /// sends no further frames. Auto-scroll goes back by itself, so it needs no warning.
+    private func warnSoon(_ message: String) {
+        guard warningTask == nil, autoScroll == nil else { return }
+        warningTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled, !self.isOver, self.autoScroll == nil else { return }
+            self.model.say(message, .warning)
+        }
+    }
+
+    private func framePlaced(clearsAnyWarning: Bool) {
+        let wasLost = warningTask != nil
+        warningTask?.cancel()
+        warningTask = nil
+        if model.tone == .warning, wasLost || clearsAnyWarning { model.say(defaultMessage) }
     }
 
     private var defaultMessage: String {
@@ -154,6 +181,8 @@ final class ScrollCaptureSession {
             CGWarpMouseCursorPosition(CGPoint(x: region.midX, y: region.midY))
             CGAssociateMouseAndMouseCursorPosition(1)
         }
+        warningTask?.cancel()
+        warningTask = nil
         model.isAutoScrolling = true
         model.say(defaultMessage, .busy)
         autoScrollTask = Task { [weak self] in await self?.runAutoScroll(in: region) }
@@ -162,16 +191,15 @@ final class ScrollCaptureSession {
     private func stopAutoScroll(_ message: String?) {
         autoScrollTask?.cancel()
         autoScrollTask = nil
+        autoScroll = nil
         model.isAutoScrolling = false
         if let message { model.say(message, .warning) }
     }
 
     private func runAutoScroll(in region: CGRect) async {
         let speed = Preferences.shared.autoScrollSpeed
-        var step = max(40, Int(self.region.height * speed.stepFraction))
-        var direction: Int32 = -1
-        var stalls = 0
-        var calibrated = false
+        autoScroll = AutoScrollController(configuration: .init(stepFraction: speed.stepFraction, pause: speed.pause),
+                                          bandHeight: bandHeight, offset: latestOffset)
         try? await Task.sleep(for: .milliseconds(150))
 
         while !Task.isCancelled && !isOver {
@@ -180,43 +208,34 @@ final class ScrollCaptureSession {
                 stopAutoScroll("Auto-scroll paused — the pointer left the capture area.")
                 return
             }
-            let before = latestOffset
-            // Several small events read as a smooth trackpad scroll to most apps.
-            let pieces = 4
-            for _ in 0..<pieces {
-                AutoScroll.post(deltaY: direction * Int32(step / pieces), at: pointer)
-                try? await Task.sleep(for: .milliseconds(12))
+            // The clock that frames are stamped with.
+            switch autoScroll?.tick(at: CMClockGetTime(CMClockGetHostTimeClock()).seconds) {
+            case .scroll(let points):
+                await post(points, at: pointer)
+            case .stop(.reachedEnd):
+                model.say("Reached the end.", .busy)
+                finish()
+                return
+            case .stop(.notScrolling):
+                stopAutoScroll("Nothing scrolls here. Try scrolling by hand, or select another area.")
+                return
+            case .stop(.lostTrack):
+                stopAutoScroll("Auto-scroll can't follow this page. Scroll back up a little and continue by hand.")
+                return
+            case .wait, nil:
+                try? await Task.sleep(for: .milliseconds(15))
             }
-            try? await Task.sleep(for: speed.interval)
-            var waited = 0
-            while latestOffset == before && !lostTrack && waited < 8 && !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(60))
-                waited += 1
-            }
-            guard !Task.isCancelled, !isOver else { return }
+        }
+    }
 
-            if lostTrack {
-                // The app scrolled further than asked: back up a bit and use smaller steps.
-                AutoScroll.post(deltaY: -direction * Int32(step / 2), at: pointer)
-                step = max(24, step / 2)
-                try? await Task.sleep(for: .milliseconds(250))
-                continue
-            }
-            let moved = latestOffset - before
-            if !calibrated && moved != 0 {
-                calibrated = true
-                if moved < 0 { direction = -direction } // this app scrolls the other way
-            }
-            if moved == 0 {
-                stalls += 1
-                if stalls >= 3 {
-                    model.say("Reached the end.", .busy)
-                    finish()
-                    return
-                }
-            } else {
-                stalls = 0
-            }
+    /// Several small events read as a smooth trackpad scroll to most apps.
+    private func post(_ points: Int, at pointer: CGPoint) async {
+        var remaining = points
+        for piecesLeft in stride(from: 4, to: 0, by: -1) {
+            let piece = remaining / piecesLeft
+            remaining -= piece
+            if piece != 0 { AutoScroll.post(deltaY: Int32(clamping: -piece), at: pointer) }
+            try? await Task.sleep(for: .milliseconds(12))
         }
     }
 
@@ -249,6 +268,7 @@ final class ScrollCaptureSession {
     }
 
     private func tearDown() {
+        warningTask?.cancel()
         HotKeyCenter.shared.unregister(id: Self.escapeHotKey)
         HotKeyCenter.shared.unregister(id: Self.returnHotKey)
         hud.orderOut(nil)
