@@ -6,7 +6,7 @@ The plan below is kept as written; this section says how it turned out. `DESIGN.
 ## Outcome
 
 - **Wrong stitches.** The old matcher placed about 28% of the test pairs wrongly (1,215 of 4,400). The
-  new one placed 1 of about 100,000 wrongly, on pages it had not been tuned on: a sidebar scrolling
+  new one placed 1 of 64,320 wrongly, on pages it had not been tuned on: a sidebar scrolling
   alone beside an almost empty page. So the exit criterion of zero was missed, narrowly.
 - **Fewer matches in small regions.** Short lists in a 400x300 region: about 85% of reachable
   frames are placed, against all of them before. This misses the criterion "no fewer than today"; it
