@@ -110,6 +110,9 @@ final class ScrollCaptureSession {
         case .lostTrack:
             lostTrack = true
             model.say("Scrolled too far at once — scroll back up a little.", .warning)
+        case .ambiguous:
+            lostTrack = true
+            model.say("Can't tell how far this moved — scroll back a little, then go slower.", .warning)
         case .scrolled:
             if lostTrack || model.tone == .warning { model.say(defaultMessage) }
             lostTrack = false

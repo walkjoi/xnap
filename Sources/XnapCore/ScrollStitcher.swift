@@ -31,6 +31,8 @@ public final class ScrollStitcher {
         case scrolled(delta: Int, appended: Int)
         /// No overlap with the previous frame: it scrolled too far in one go.
         case lostTrack
+        /// The frame fits in several places (e.g. identical rows), so nothing was added.
+        case ambiguous
         /// Frame size differs from the first frame; ignored.
         case sizeMismatch
         /// The height limit was reached; later frames are ignored.
@@ -51,7 +53,20 @@ public final class ScrollStitcher {
     public private(set) var fixedBottom: Int?
     public var hasContent: Bool { !slices.isEmpty }
 
-    private var previous: FrameSignature?
+    /// A frame whose position is known, for measuring later frames against.
+    private struct Reference {
+        var signature: FrameSignature
+        var offset: Int
+    }
+
+    private let estimator: ShiftEstimator
+    /// Offsets are whole pixels, so measuring against every previous frame would add up rounding
+    /// errors when content moves by fractions. `keyframe` is only replaced when the offset is
+    /// exact, or after a quarter frame of movement.
+    private var keyframe: Reference?
+    private var latest: Reference?
+    /// Zones of the width that scroll, known after the first movement.
+    private var pane: Set<Int> = []
     private var slices: [Bitmap] = []
     private var committedEnd = 0
     private var maxOffset = 0
@@ -60,21 +75,32 @@ public final class ScrollStitcher {
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
+        var estimator = ShiftEstimator()
+        estimator.minimumOverlapFraction = configuration.minimumOverlapFraction
+        self.estimator = estimator
     }
 
     // MARK: - Feeding frames
 
     @discardableResult
     public func add(_ frame: Bitmap) -> Outcome {
+        frame.withPixelView { add($0) }
+    }
+
+    /// Copies only the rows it keeps, so `frame` may borrow a capture buffer.
+    @discardableResult
+    public func add(_ frame: PixelView) -> Outcome {
         if limitHit { return .limitReached }
 
-        guard let prev = previous else {
+        guard let keyframe, let latest else {
             guard frame.width > 0, frame.height > 0 else { return .sizeMismatch }
             frameWidth = frame.width
             frameHeight = frame.height
-            previous = FrameSignature(frame)
+            let start = Reference(signature: FrameSignature(frame), offset: 0)
+            keyframe = start
+            latest = start
             let rows = min(frame.height, configuration.maxOutputHeight)
-            slices = [rows == frame.height ? frame : frame.rows(0..<rows)]
+            slices = [frame.rows(0..<rows)]
             committedEnd = rows
             outputHeight = rows
             matchedFrames = 1
@@ -83,40 +109,48 @@ public final class ScrollStitcher {
         guard frame.width == frameWidth, frame.height == frameHeight else { return .sizeMismatch }
 
         let current = FrameSignature(frame)
-        if current.hashes == prev.hashes { return .unchanged }
-
-        let h = frameHeight
-        let maxFixed = Int(Double(h) * configuration.maxFixedFraction)
-        let top = fixedTop ?? min(maxFixed, leadingEqualRows(prev, current))
-        let bottom = fixedBottom ?? min(maxFixed, trailingEqualRows(prev, current))
-        let band = top..<(h - bottom)
-        let minOverlap = max(8, Int(Double(band.count) * configuration.minimumOverlapFraction))
-
-        // Almost everything is identical in place: a local change, not a scroll.
-        guard band.count >= minOverlap * 2 else {
-            previous = current
-            return .unchanged
+        // Fast scrolling can leave the keyframe behind while the latest frame still overlaps.
+        var references = [keyframe]
+        if latest.offset != keyframe.offset { references.append(latest) }
+        var isAmbiguous = false
+        for reference in references {
+            let (top, bottom) = fixedRows(reference.signature, current)
+            let estimate = estimator.estimate(from: reference.signature, to: current,
+                                              band: top..<(frameHeight - bottom),
+                                              content: (fixedTop ?? 0)..<(frameHeight - (fixedBottom ?? 0)), pane: pane)
+            switch estimate.verdict {
+            case .still:
+                return accept(current, frame, offset: reference.offset, isExact: estimate.isExact, top: top, bottom: bottom)
+            case .moved(let dy):
+                if pane.isEmpty { pane = estimate.movingZones }
+                return accept(current, frame, offset: reference.offset + dy, isExact: estimate.isExact, top: top, bottom: bottom)
+            case .ambiguous:
+                isAmbiguous = true
+            case .lost:
+                break
+            }
         }
-
-        let shift: Int
-        if let dy = votedShift(prev, current, band: band, minOverlap: minOverlap) {
-            shift = dy
-        } else if samePositionSimilarity(prev, current, band: band) >= 0.8 {
-            previous = current
-            return .unchanged
-        } else if let dy = searchedShift(prev, current, band: band, minOverlap: minOverlap) {
-            // Re-rendered in place (noise, not movement): track it without appending anything.
-            if dy == 0 { previous = current; return .unchanged }
-            shift = dy
-        } else {
-            return .lostTrack
-        }
-
-        return apply(shift: shift, frame: frame, signature: current, top: top, bottom: bottom)
+        return isAmbiguous ? .ambiguous : .lostTrack
     }
 
-    private func apply(shift dy: Int, frame: Bitmap, signature: FrameSignature, top: Int, bottom: Int) -> Outcome {
+    private func fixedRows(_ a: FrameSignature, _ b: FrameSignature) -> (top: Int, bottom: Int) {
+        let maxFixed = Int(Double(frameHeight) * configuration.maxFixedFraction)
+        return (fixedTop ?? min(maxFixed, leadingEqualRows(a, b)),
+                fixedBottom ?? min(maxFixed, trailingEqualRows(a, b)))
+    }
+
+    private func accept(_ signature: FrameSignature, _ frame: PixelView, offset: Int, isExact: Bool,
+                        top: Int, bottom: Int) -> Outcome {
+        let reference = Reference(signature: signature, offset: offset)
+        latest = reference
+        if isExact || abs(offset - keyframe!.offset) >= frameHeight / 4 { keyframe = reference }
+        if offset == currentOffset { return .unchanged }
+        return apply(offset: offset, frame: frame, top: top, bottom: bottom)
+    }
+
+    private func apply(offset newOffset: Int, frame: PixelView, top: Int, bottom: Int) -> Outcome {
         let h = frameHeight
+        let dy = newOffset - currentOffset
 
         if fixedTop == nil {
             // First real movement: the fixed header/footer are now known. The first frame's
@@ -130,7 +164,6 @@ public final class ScrollStitcher {
             }
         }
 
-        let newOffset = currentOffset + dy
         var appended = 0
         let bandBottom = newOffset + h - bottom
         if bandBottom > committedEnd {
@@ -152,7 +185,6 @@ public final class ScrollStitcher {
             footer = bottom > 0 ? frame.rows((h - bottom)..<h) : nil
         }
 
-        previous = signature
         currentOffset = newOffset
         matchedFrames += 1
         outputHeight = committedEnd + (footer?.height ?? 0)
@@ -218,103 +250,5 @@ public final class ScrollStitcher {
         var n = 0
         while n < a.height && a.hashes[a.height - 1 - n] == b.hashes[b.height - 1 - n] { n += 1 }
         return n
-    }
-
-    private func samePositionSimilarity(_ a: FrameSignature, _ b: FrameSignature, band: Range<Int>) -> Double {
-        guard !band.isEmpty else { return 1 }
-        var same = 0
-        for y in band where a.hashes[y] == b.hashes[y] { same += 1 }
-        return Double(same) / Double(band.count)
-    }
-
-    /// Exact-hash voting: every detailed row of the new frame votes for the offsets at
-    /// which an identical row exists in the previous frame. Best candidates are verified.
-    /// Convention: `current[y] ≈ previous[y + dy]`, so scrolling down gives `dy > 0`.
-    private func votedShift(_ prev: FrameSignature, _ cur: FrameSignature,
-                            band: Range<Int>, minOverlap: Int) -> Int? {
-        let n = band.count
-        var index: [UInt64: [Int]] = [:]
-        index.reserveCapacity(n)
-        for j in band where !prev.flat[j] { index[prev.hashes[j], default: []].append(j) }
-
-        var votes = [Int32](repeating: 0, count: 2 * n + 1)
-        for y in band where !cur.flat[y] {
-            guard let matches = index[cur.hashes[y]], matches.count <= 4 else { continue }
-            for j in matches {
-                let dy = j - y
-                if dy == 0 || n - abs(dy) < minOverlap { continue }
-                votes[dy + n] += 1
-            }
-        }
-
-        var candidates: [(dy: Int, votes: Int32)] = []
-        for (i, v) in votes.enumerated() where v >= 2 { candidates.append((i - n, v)) }
-        candidates.sort { $0.votes != $1.votes ? $0.votes > $1.votes : abs($0.dy) < abs($1.dy) }
-
-        var best: (dy: Int, score: Double, votes: Int32)?
-        for candidate in candidates.prefix(4) {
-            let score = verify(prev, cur, dy: candidate.dy, band: band)
-            guard score >= 0.6 else { continue }
-            if best == nil || score > best!.score + 0.02 { best = (candidate.dy, score, candidate.votes) }
-        }
-        return best?.dy
-    }
-
-    /// Share of detailed overlapping rows that match exactly at offset `dy`.
-    private func verify(_ prev: FrameSignature, _ cur: FrameSignature, dy: Int, band: Range<Int>) -> Double {
-        let lo = max(band.lowerBound, band.lowerBound - dy)
-        let hi = min(band.upperBound, band.upperBound - dy)
-        guard hi > lo else { return 0 }
-        var match = 0, mismatch = 0
-        for y in lo..<hi {
-            let j = y + dy
-            if cur.flat[y] && prev.flat[j] {
-                // Blank on both sides: only a mismatch if the background color differs.
-                if cur.featureDistance(row: y, to: prev, row: j) > FrameSignature.binCount * 3 { mismatch += 1 }
-                continue
-            }
-            if cur.hashes[y] == prev.hashes[j] { match += 1 } else { mismatch += 1 }
-        }
-        let total = match + mismatch
-        return total >= 4 ? Double(match) / Double(total) : 0
-    }
-
-    /// Fallback for content that doesn't re-render pixel-identically: exhaustive search for
-    /// the offset minimizing the mean feature distance. Returns 0 if nothing moved.
-    private func searchedShift(_ prev: FrameSignature, _ cur: FrameSignature,
-                               band: Range<Int>, minOverlap: Int) -> Int? {
-        let n = band.count
-        let maxShift = n - minOverlap
-        guard maxShift > 0 else { return nil }
-        let rowStep = n > 600 ? 3 : (n > 300 ? 2 : 1)
-        let bins = FrameSignature.binCount
-
-        var bestDy = 0
-        var bestCost = Double.greatestFiniteMagnitude
-        prev.features.withUnsafeBufferPointer { pf in
-            cur.features.withUnsafeBufferPointer { cf in
-                let pBase = pf.baseAddress!, cBase = cf.baseAddress!
-                for dy in -maxShift...maxShift {
-                    let lo = max(band.lowerBound, band.lowerBound - dy)
-                    let hi = min(band.upperBound, band.upperBound - dy)
-                    var sum = 0, rows = 0, detailed = 0
-                    var y = lo
-                    let budget = bestCost * Double((hi - lo) / rowStep + 1)
-                    while y < hi {
-                        let pa = cBase + y * bins, pb = pBase + (y + dy) * bins
-                        for k in 0..<bins { sum += abs(Int(pa[k]) - Int(pb[k])) }
-                        if !cur.flat[y] { detailed += 1 }
-                        rows += 1
-                        y += rowStep
-                        if Double(sum) / Double(bins) > budget { break }
-                    }
-                    guard rows > 0, detailed >= 4, y >= hi else { continue }
-                    let cost = Double(sum) / Double(rows * bins)
-                    if cost < bestCost { bestCost = cost; bestDy = dy }
-                }
-            }
-        }
-        // Mean per-bin luminance difference must be small for a credible match.
-        return bestCost <= 2.5 ? bestDy : nil
     }
 }
