@@ -118,7 +118,11 @@ final class ScrollCaptureSession {
             finish()
         case .sizeMismatch:
             model.say("The capture area changed size — press Done to keep what's captured.", .warning)
-        case .started, .unchanged:
+        case .unchanged:
+            // Back exactly where the last matched frame was: that also ends "lost track".
+            if lostTrack { model.say(defaultMessage) }
+            lostTrack = false
+        case .started:
             break
         }
     }
