@@ -77,7 +77,10 @@ struct ShiftEstimator {
             if inPlace.rows < 4 { continue }
             if inPlace.cost <= 0.05 { still.insert(zone) } else { moving.insert(zone) }
         }
-        let unmoved = Estimate(verdict: .still, isExact: exactShare(reference, current, dy: 0, band: content) >= 0.5)
+        // A table that moved by whole rows can look static but for one column of numbers.
+        let unmoved = hasOddColumn(reference, current, dy: 0, band: content)
+            ? Estimate(verdict: .ambiguous)
+            : Estimate(verdict: .still, isExact: exactShare(reference, current, dy: 0, band: content) >= 0.5)
         if moving.isEmpty {
             // With nothing to compare, only identical rows can show that the page stayed put.
             return still.isEmpty && !unmoved.isExact ? Estimate(verdict: .lost) : unmoved
@@ -111,6 +114,8 @@ struct ShiftEstimator {
         // Rows that repeat except for a number look static after a jump of whole rows, which leaves
         // only the digits to match. So little detail must match very well.
         if motion.detail < 0.2, best.cost > 0.15 { return Estimate(verdict: .ambiguous) }
+        if best.rows < 2 * minimumRows, best.cost > 0.15 { return Estimate(verdict: .ambiguous) }
+        if !Self.isDistinctive(b, rows: Self.overlap(band, best.dy), band: band) { return Estimate(verdict: .ambiguous) }
         if hasOddColumn(a, b, dy: best.dy, band: band) { return Estimate(verdict: .ambiguous) }
         return Estimate(verdict: .moved(best.dy),
                         isExact: exactShare(reference, current, dy: best.dy, band: band) >= 0.5,
@@ -148,8 +153,31 @@ struct ShiftEstimator {
             if hasDetail { detailedBlocks += 1 }
             start = end
         }
+        // In place, a caret or spinner may fill the only block of a small region.
+        guard dy != 0 || detailedBlocks >= 3 else { return false }
         guard clean * 3 >= compared else { return false }
-        return dirtyBlocks.contains { $0 > 0 && Double($0) >= 0.85 * Double(detailedBlocks) }
+        // With only a line or two to go by, one number that differs is enough to doubt it.
+        let needed = dy != 0 && detailedBlocks <= 3 ? 1 : 0.85 * Double(detailedBlocks)
+        return dirtyBlocks.contains { $0 > 0 && Double($0) >= needed }
+    }
+
+    /// Whether what these rows show is enough to identify them. The same line of text often occurs more
+    /// than once on a page ("Read more"), so a small overlap must show more than one.
+    static func isDistinctive(_ frame: FrameSignature, rows: Range<Int>, band: Range<Int>) -> Bool {
+        if rows.count * 2 >= band.count { return true }
+        let shortestLine = 6, tallestLine = 40, gap = 3
+        var lines = 0, start = 0, last = -gap - 1
+        for y in rows {
+            // Smooth photos have hardly any gradients, but no two rows alike; borders are the opposite.
+            let energy = frame.energy[(y * zones)..<((y + 1) * zones)].reduce(0, +)
+            guard energy >= 16 || (!frame.flat[y] && y > 0 && frame.hashes[y] != frame.hashes[y - 1]) else { continue }
+            if y - last > gap { start = y }
+            let height = y - start + 1, previous = last - start + 1
+            if height >= shortestLine, y - last > gap || previous < shortestLine { lines += 1 }
+            if lines >= 2 || height >= tallestLine { return true }
+            last = y
+        }
+        return false
     }
 
     // MARK: - Exact matches
@@ -161,7 +189,8 @@ struct ShiftEstimator {
         let seen = RowAnchors(b.hashes, flat: b.flat, rows: band.filter { a.hashes[$0] != b.hashes[$0] })
         guard let dy = known.agreedOffset(with: seen, minimumRows: minimumRows),
               dy != 0, band.count - abs(dy) >= minOverlap,
-              exactShare(a, b, dy: dy, band: band) >= 0.95 else { return nil }
+              exactShare(a, b, dy: dy, band: band) >= 0.95,
+              Self.isDistinctive(b, rows: Self.overlap(band, dy), band: band) else { return nil }
         return dy
     }
 
@@ -209,11 +238,20 @@ struct ShiftEstimator {
     /// The best distinct offsets, cheapest first: a coarse pass over every offset, then full resolution.
     private func findPeaks(_ a: FrameSignature, _ b: FrameSignature, band: Range<Int>, zones: [Int], maxShift: Int) -> [Peak] {
         let step = band.count > 600 ? 3 : (band.count > 300 ? 2 : 1)
-        var coarse: [Peak] = []
-        coarse.reserveCapacity(2 * maxShift + 1)
-        for dy in -maxShift...maxShift {
-            let match = cost(a, b, dy: dy, band: band, step: step, zones: zones)
-            if match.rows >= 8 { coarse.append(Peak(dy: dy, match: match)) }
+        let offsets = Array(-maxShift...maxShift)
+        var matches = [Match?](repeating: nil, count: offsets.count)
+        // Interleaved, because small offsets compare more rows than large ones.
+        let workers = min(8, ProcessInfo.processInfo.activeProcessorCount)
+        matches.withUnsafeMutableBufferPointer { buffer in
+            nonisolated(unsafe) let buffer = buffer // every worker writes its own elements
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for i in stride(from: worker, to: offsets.count, by: workers) {
+                    buffer[i] = cost(a, b, dy: offsets[i], band: band, step: step, zones: zones)
+                }
+            }
+        }
+        var coarse = zip(offsets, matches).compactMap { dy, match in
+            match.flatMap { $0.rows >= 8 ? Peak(dy: dy, match: $0) : nil }
         }
         coarse.sort { ($0.cost, abs($0.dy), $0.dy) < ($1.cost, abs($1.dy), $1.dy) }
 

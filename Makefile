@@ -12,7 +12,8 @@ test:
 # The slow stitching matrix, in a release build. XNAP_SEEDS=1,2,3 tries other generated pages.
 verify:
 	swift build -c release --build-tests -Xswiftc -enable-testing || swift build -c release --build-tests -Xswiftc -enable-testing
-	swift test -c release --skip-build -Xswiftc -enable-testing --filter XnapCoreTests
+	swift test -c release --skip-build -Xswiftc -enable-testing --skip StitcherPerformance
+	swift test -c release --skip-build -Xswiftc -enable-testing --filter StitcherPerformance
 
 bench:
 	swift build -c release --build-tests -Xswiftc -enable-testing || swift build -c release --build-tests -Xswiftc -enable-testing

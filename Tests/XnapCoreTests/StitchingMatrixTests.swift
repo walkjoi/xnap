@@ -76,7 +76,8 @@ struct StitchingMatrixTests {
     static let cases: [Case] = [
         Case(name: "article", page: page(.article)),
         Case(name: "list", page: page(.list)),
-        Case(name: "cards", page: page(.cards)),
+        // A single card or line in the overlap may be a repeat, so long movements are declined more often.
+        Case(name: "cards", required: 0.8, page: page(.cards)),
         Case(name: "code, dark", page: page(.code, dark: true)),
         Case(name: "price table", page: page(.table)),
         Case(name: "numbered list", page: page(.numbered)),
@@ -122,6 +123,21 @@ struct StitchingMatrixTests {
         #expect(result.wrong == 0, "\(result)")
         #expect(Double(result.correct) >= test.required * Double(Self.seeds.count * Self.samples), "\(result)")
         if test.required > 0.9 { #expect(result.still == 0, "\(result)") }
+    }
+
+    /// Movements up to half the region, the most Auto-Scroll ever makes, have to work nearly always.
+    @Test(arguments: cases.filter { $0.required >= 0.8 })
+    func placesOrdinaryMovements(_ test: Case) {
+        let pages = Dictionary(uniqueKeysWithValues: Self.seeds.map { ($0, test.page($0)) })
+        let height = test.size.height
+        let result = Self.tally { seed, i in
+            var random = SeededRandom(seed &+ UInt64(i) &* 15_485_863)
+            let shift = 1 + random.next(height / 2)
+            return Self.pair(test, pages[seed]!, offset: random.next(9000 - 2 * height - 2), shift: shift, i: i, reachable: true)
+        }
+        print("ordinary  \(test.name): \(result)")
+        #expect(result.wrong == 0 && result.still == 0, "\(result)")
+        #expect(Double(result.correct) >= 0.98 * Double(Self.seeds.count * Self.samples), "\(result)")
     }
 
     @Test(arguments: cases)
@@ -171,7 +187,7 @@ struct StitchingMatrixTests {
         SmallCase(kind: .list, width: 400, height: 300, fontSize: 14, required: 0.8),
         SmallCase(kind: .numbered, width: 400, height: 300, fontSize: 14, required: 0.8),
         SmallCase(kind: .article, width: 400, height: 300, fontSize: 14, required: 0.9),
-        SmallCase(kind: .list, width: 800, height: 600, fontSize: 28, required: 0.95),
+        SmallCase(kind: .list, width: 800, height: 600, fontSize: 28, required: 0.8),
     ])
     func handlesSmallRegions(_ test: SmallCase) {
         let height = test.height

@@ -29,7 +29,8 @@ struct CapturedRows {
         else { return nil }
 
         let low = max(rows.lowerBound, -offset), high = min(rows.upperBound, hashes.count - offset)
-        guard high - low >= ShiftEstimator.minimumOverlap(band: rows.count, fraction: minimumOverlap) else { return nil }
+        guard high - low >= ShiftEstimator.minimumOverlap(band: rows.count, fraction: minimumOverlap),
+              ShiftEstimator.isDistinctive(frame, rows: low..<high, band: rows) else { return nil }
         var same = 0, detailed = 0
         for y in low..<high where !(frame.flat[y] && flat[y + offset]) {
             detailed += 1
