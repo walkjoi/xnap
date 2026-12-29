@@ -3,7 +3,7 @@ import Foundation
 
 /// Builds one tall image out of successive captures of a scrolling region. Each frame's
 /// offset from the previous one is measured and only newly revealed rows are appended;
-/// sticky headers and footers are detected at the first movement and kept once.
+/// sticky headers and footers are detected as it moves and kept once.
 public final class ScrollStitcher {
     public struct Configuration: Sendable {
         /// Hard limit on the height of the result, in pixels.
@@ -49,8 +49,9 @@ public final class ScrollStitcher {
     public private(set) var matchedFrames = 0
     /// Current scroll position relative to the first frame.
     public private(set) var currentOffset = 0
-    public private(set) var fixedTop: Int?
-    public private(set) var fixedBottom: Int?
+    /// Height of the bar that stays at the top while content scrolls, once known. Bars may come and go.
+    public var fixedTop: Int? { recentBars.map(\.top).min() }
+    public var fixedBottom: Int? { recentBars.map(\.bottom).min() }
     public var hasContent: Bool { !slices.isEmpty }
 
     /// A frame whose position is known, for measuring later frames against.
@@ -59,12 +60,23 @@ public final class ScrollStitcher {
         var offset: Int
     }
 
+    private struct Bars {
+        var top: Int
+        var bottom: Int
+    }
+
+    /// Bars seen in the last few movements.
+    private var recentBars: [Bars] = []
+    private static let barMemory = 3
+
     private let estimator: ShiftEstimator
     /// Offsets are whole pixels, so measuring against every previous frame would add up rounding
     /// errors when content moves by fractions. `keyframe` is only replaced when the offset is
     /// exact, or after a quarter frame of movement.
     private var keyframe: Reference?
     private var latest: Reference?
+    /// Fingerprints of every row captured so far, for finding the way back after losing track.
+    private var captured = CapturedRows()
     /// Zones of the width that scroll, known after the first movement.
     private var pane: Set<Int> = []
     private var slices: [Bitmap] = []
@@ -101,6 +113,7 @@ public final class ScrollStitcher {
             latest = start
             let rows = min(frame.height, configuration.maxOutputHeight)
             slices = [frame.rows(0..<rows)]
+            captured.append(start.signature, rows: 0..<rows)
             committedEnd = rows
             outputHeight = rows
             matchedFrames = 1
@@ -114,60 +127,67 @@ public final class ScrollStitcher {
         if latest.offset != keyframe.offset { references.append(latest) }
         var isAmbiguous = false
         for reference in references {
-            let (top, bottom) = fixedRows(reference.signature, current)
+            let bars = fixedRows(reference.signature, current)
             let estimate = estimator.estimate(from: reference.signature, to: current,
-                                              band: top..<(frameHeight - bottom),
+                                              band: bars.top..<(frameHeight - bars.bottom),
                                               content: (fixedTop ?? 0)..<(frameHeight - (fixedBottom ?? 0)), pane: pane)
             switch estimate.verdict {
             case .still:
-                return accept(current, frame, offset: reference.offset, isExact: estimate.isExact, top: top, bottom: bottom)
+                return accept(current, frame, offset: reference.offset, isExact: estimate.isExact, bars: nil)
             case .moved(let dy):
                 if pane.isEmpty { pane = estimate.movingZones }
-                return accept(current, frame, offset: reference.offset + dy, isExact: estimate.isExact, top: top, bottom: bottom)
+                return accept(current, frame, offset: reference.offset + dy, isExact: estimate.isExact,
+                              bars: movingBars(reference.signature, current, dy: dy))
             case .ambiguous:
                 isAmbiguous = true
             case .lost:
                 break
             }
         }
+        if let offset = captured.locate(current, rows: (fixedTop ?? 0)..<(frameHeight - (fixedBottom ?? 0)),
+                                        minimumOverlap: configuration.minimumOverlapFraction) {
+            return accept(current, frame, offset: offset, isExact: true, bars: nil)
+        }
         return isAmbiguous ? .ambiguous : .lostTrack
     }
 
-    private func fixedRows(_ a: FrameSignature, _ b: FrameSignature) -> (top: Int, bottom: Int) {
-        let maxFixed = Int(Double(frameHeight) * configuration.maxFixedFraction)
-        return (fixedTop ?? min(maxFixed, leadingEqualRows(a, b)),
-                fixedBottom ?? min(maxFixed, trailingEqualRows(a, b)))
+    /// Rows at the top and bottom that look the same in both frames. May include content that happens
+    /// to match, such as blank rows; that only narrows the band that is compared.
+    private func fixedRows(_ a: FrameSignature, _ b: FrameSignature) -> Bars {
+        let known = Bars(top: fixedTop ?? 0, bottom: fixedBottom ?? 0)
+        return Bars(top: min(maxFixed, max(known.top, leadingEqualRows(a, b))),
+                    bottom: min(maxFixed, max(known.bottom, trailingEqualRows(a, b))))
     }
 
-    private func accept(_ signature: FrameSignature, _ frame: PixelView, offset: Int, isExact: Bool,
-                        top: Int, bottom: Int) -> Outcome {
+    private var maxFixed: Int { Int(Double(frameHeight) * configuration.maxFixedFraction) }
+
+    /// - Parameter bars: fixed rows seen in this movement; nil if it wasn't measured against a nearby frame.
+    private func accept(_ signature: FrameSignature, _ frame: PixelView, offset: Int, isExact: Bool, bars: Bars?) -> Outcome {
         let reference = Reference(signature: signature, offset: offset)
         latest = reference
         if isExact || abs(offset - keyframe!.offset) >= frameHeight / 4 { keyframe = reference }
         if offset == currentOffset { return .unchanged }
-        return apply(offset: offset, frame: frame, top: top, bottom: bottom)
+
+        if let bars {
+            recentBars.append(bars)
+            if recentBars.count > Self.barMemory { recentBars.removeFirst() }
+        }
+        return apply(offset: offset, frame: frame, signature: signature)
     }
 
-    private func apply(offset newOffset: Int, frame: PixelView, top: Int, bottom: Int) -> Outcome {
+    private func apply(offset newOffset: Int, frame: PixelView, signature: FrameSignature) -> Outcome {
         let h = frameHeight
-        let dy = newOffset - currentOffset
+        // The largest recent estimate is safe: rows wrongly taken for a bar are added by a later frame.
+        let top = recentBars.map(\.top).max() ?? 0
+        let bottom = recentBars.map(\.bottom).max() ?? 0
+        if bottom > footerHeight { withdrawFooter(height: bottom) }
 
-        if fixedTop == nil {
-            // First real movement: the fixed header/footer are now known. The first frame's
-            // footer rows are provisional content, so trim them and keep them as the footer.
-            fixedTop = top
-            fixedBottom = bottom
-            if bottom > 0, let first = slices.first, slices.count == 1, first.height == h {
-                footer = first.rows((h - bottom)..<h)
-                slices[0] = first.rows(0..<(h - bottom))
-                committedEnd = h - bottom
-            }
-        }
+        let start = committedEnd - newOffset
+        // The rows in between are hidden behind the top bar, so joining here would skip them.
+        if newOffset > maxOffset, start < top { return .lostTrack }
 
         var appended = 0
-        let bandBottom = newOffset + h - bottom
-        if bandBottom > committedEnd {
-            let start = max(top, committedEnd - newOffset)
+        if newOffset >= maxOffset {
             var end = h - bottom
             let room = configuration.maxOutputHeight - committedEnd - bottom
             if end - start > room {
@@ -176,19 +196,42 @@ public final class ScrollStitcher {
             }
             if end > start {
                 slices.append(frame.rows(start..<end))
+                captured.append(signature, rows: start..<end)
                 appended = end - start
                 committedEnd += appended
             }
-        }
-        if newOffset >= maxOffset {
-            maxOffset = newOffset
-            footer = bottom > 0 ? frame.rows((h - bottom)..<h) : nil
+            // Everything below the last added row; also right if the bar has just shrunk.
+            if !limitHit {
+                maxOffset = newOffset
+                footer = committedEnd - newOffset < h ? frame.rows((committedEnd - newOffset)..<h) : nil
+            } else if bottom > 0 {
+                footer = frame.rows((h - bottom)..<h)
+            }
         }
 
+        let dy = newOffset - currentOffset
         currentOffset = newOffset
         matchedFrames += 1
-        outputHeight = committedEnd + (footer?.height ?? 0)
+        outputHeight = committedEnd + footerHeight
         return limitHit ? .limitReached : .scrolled(delta: dy, appended: appended)
+    }
+
+    private var footerHeight: Int { footer?.height ?? 0 }
+
+    /// A bar at the bottom turned out taller than assumed, or appeared mid-capture. Its rows were added
+    /// as content, so move them into the footer; the next frame supplies what was behind it.
+    private func withdrawFooter(height: Int) {
+        var surplus = min(height - footerHeight, committedEnd)
+        committedEnd -= surplus
+        captured.removeLast(surplus)
+        var parts = footer.map { [$0] } ?? []
+        while surplus > 0, let last = slices.popLast() {
+            let kept = max(0, last.height - surplus)
+            parts.insert(last.rows(kept..<last.height), at: 0)
+            if kept > 0 { slices.append(last.rows(0..<kept)) }
+            surplus -= last.height - kept
+        }
+        footer = Bitmap.stack(parts)
     }
 
     // MARK: - Output
@@ -239,6 +282,28 @@ public final class ScrollStitcher {
     }
 
     // MARK: - Matching
+
+    /// Fixed rows measured once the movement is known. Unlike in `fixedRows`, a row may differ slightly,
+    /// like a clock in a status bar, if staying put explains it far better than moving does. And a bar
+    /// ends at the last row that moving can't explain, so blank content isn't mistaken for one.
+    private func movingBars(_ a: FrameSignature, _ b: FrameSignature, dy: Int) -> Bars {
+        func height(_ row: (Int) -> Int) -> Int {
+            var bar = 0
+            for i in 0..<maxFixed {
+                let y = row(i), source = y + dy
+                let canTell = (0..<frameHeight).contains(source)
+                if a.hashes[y] == b.hashes[y] {
+                    if !canTell || a.hashes[source] != b.hashes[y] { bar = i + 1 }
+                } else {
+                    guard a.difference(row: y, to: b, row: y) <= 0.2,
+                          !canTell || a.difference(row: source, to: b, row: y) >= 0.5 else { break }
+                    bar = i + 1
+                }
+            }
+            return bar
+        }
+        return Bars(top: height { $0 }, bottom: height { frameHeight - 1 - $0 })
+    }
 
     private func leadingEqualRows(_ a: FrameSignature, _ b: FrameSignature) -> Int {
         var y = 0

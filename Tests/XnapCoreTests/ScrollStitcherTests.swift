@@ -170,7 +170,9 @@ struct ScrollStitcherTests {
         for (i, offset) in offsets.enumerated() {
             let f = addNoise(frame(doc, offset: offset, height: viewport), amplitude: 4, seed: UInt64(i + 1))
             let outcome = stitcher.add(f)
-            if i > 0 { #expect(outcome == .scrolled(delta: offset - offsets[i - 1], appended: offset - offsets[i - 1])) }
+            // Rows that might belong to a bar can be added a frame later, so only the distance is exact.
+            if i > 0, case .scrolled(let delta, _) = outcome { #expect(delta == offset - offsets[i - 1]) }
+            #expect(stitcher.outputHeight == offset + viewport, "frame \(i): \(outcome)")
         }
         let result = stitcher.makeBitmap()!
         #expect(result.height == 1500 + viewport)

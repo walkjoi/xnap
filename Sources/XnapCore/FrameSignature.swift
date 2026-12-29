@@ -13,9 +13,9 @@ struct FrameSignature {
     static let zoneStride = 2 * binsPerZone
     static let rowStride = zoneCount * zoneStride
 
-    private(set) var height: Int
-    private(set) var hashes: [UInt64]
-    private(set) var flat: [Bool]
+    let height: Int
+    let hashes: [UInt64]
+    let flat: [Bool]
     /// `height * rowStride` values, zone by zone.
     var gradients: [Int8]
     /// Sum of absolute gradients per row and zone; 0 where a row merely continues the one above,
@@ -93,6 +93,17 @@ struct FrameSignature {
         self.flat = flat
         self.gradients = gradients
         self.energy = energy
+    }
+
+    /// 0 (same detail) to 1 (unrelated) between two rows. Blank rows are unrelated to anything.
+    func difference(row a: Int, to other: FrameSignature, row b: Int) -> Double {
+        var difference = 0, total = 0
+        for k in 0..<Self.rowStride {
+            let p = Int(gradients[a * Self.rowStride + k]), q = Int(other.gradients[b * Self.rowStride + k])
+            difference += abs(p - q)
+            total += abs(p) + abs(q)
+        }
+        return total >= 16 ? Double(difference) / Double(total) : 1
     }
 
     /// Differences of a single level are dithering, not detail.
