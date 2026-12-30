@@ -10,7 +10,7 @@ private let isOptimizedBuild = false
 private let isOptimizedBuild = true
 #endif
 
-@Suite("StitcherPerformance")
+@Suite("StitcherPerformance", .serialized)
 struct StitcherPerformanceTests {
     @Test(.enabled(if: isOptimizedBuild, "timings are only meaningful in release builds"))
     func perFrameCost() {
@@ -45,5 +45,24 @@ struct StitcherPerformanceTests {
         let t = Date()
         fallback.add(noisyFrame)
         print("fallback search: \(String(format: "%.1f", Date().timeIntervalSince(t) * 1000)) ms")
+    }
+
+    /// The slowest frames are those that can't be placed: every offset is tried, against both references.
+    @Test(.enabled(if: isOptimizedBuild, "timings are only meaningful in release builds"),
+          arguments: [(1600, 1800, 25.0), (5120, 2880, 50.0)])
+    func lostFrameCost(_ width: Int, _ height: Int, _ budget: Double) {
+        let page = makePage(.article, width: width, height: height * 4, seed: 3)
+        let stitcher = ScrollStitcher()
+        stitcher.add(page.rows(0..<height))
+        stitcher.add(page.viewport(at: 20.5, height: height)) // not exact, so keyframe and latest differ
+        let lost = (0..<5).map { page.rows((height * 2 + $0 * 40)..<(height * 3 + $0 * 40)) }
+        let times = lost.map { frame in
+            let start = Date()
+            let outcome = stitcher.add(frame)
+            #expect(outcome == .lostTrack || outcome == .ambiguous)
+            return Date().timeIntervalSince(start) * 1000
+        }.sorted()
+        print("lost frame: \(String(format: "%.1f", times[2])) ms, worst \(String(format: "%.1f", times[4])) for \(width)x\(height)")
+        #expect(times[2] < budget)
     }
 }

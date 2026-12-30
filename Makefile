@@ -1,4 +1,4 @@
-.PHONY: build test bench app run icon clean
+.PHONY: build test verify bench app run icon clean
 
 build:
 	swift build
@@ -8,6 +8,12 @@ build:
 test:
 	swift build --build-tests || swift build --build-tests
 	swift test --skip-build
+
+# The slow stitching matrix, in a release build. XNAP_SEEDS=1,2,3 tries other generated pages.
+verify:
+	swift build -c release --build-tests -Xswiftc -enable-testing || swift build -c release --build-tests -Xswiftc -enable-testing
+	swift test -c release --skip-build -Xswiftc -enable-testing --skip StitcherPerformance
+	swift test -c release --skip-build -Xswiftc -enable-testing --filter StitcherPerformance
 
 bench:
 	swift build -c release --build-tests -Xswiftc -enable-testing || swift build -c release --build-tests -Xswiftc -enable-testing

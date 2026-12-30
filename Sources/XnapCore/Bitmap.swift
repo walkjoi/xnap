@@ -118,3 +118,36 @@ public struct Bitmap: Sendable, Equatable {
                        intent: .defaultIntent)
     }
 }
+
+/// Borrowed pixels in the same format as `Bitmap`, e.g. a locked `CVPixelBuffer`.
+/// Only valid while the owner of `base` keeps it alive.
+public struct PixelView {
+    public let width: Int
+    public let height: Int
+    public let bytesPerRow: Int
+    public let base: UnsafeRawPointer
+
+    public init(width: Int, height: Int, bytesPerRow: Int, base: UnsafeRawPointer) {
+        self.width = width
+        self.height = height
+        self.bytesPerRow = bytesPerRow
+        self.base = base
+    }
+
+    /// A copy of a horizontal band of rows.
+    public func rows(_ range: Range<Int>) -> Bitmap {
+        precondition(range.lowerBound >= 0 && range.upperBound <= height)
+        return Bitmap(width: width, height: range.count, bytesPerRow: bytesPerRow,
+                      base: base + range.lowerBound * bytesPerRow)
+    }
+}
+
+extension Bitmap {
+    public func withPixelView<T>(_ body: (PixelView) -> T) -> T {
+        pixels.withUnsafeBytes { raw in
+            // An empty array may have no base address; nothing is read from it in that case.
+            let base = raw.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!
+            return body(PixelView(width: width, height: height, bytesPerRow: bytesPerRow, base: base))
+        }
+    }
+}

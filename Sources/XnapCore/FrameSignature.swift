@@ -1,18 +1,33 @@
 import Foundation
 
 /// Per-row fingerprints of a frame for measuring how far content moved between captures:
-/// exact `hashes`, `flat` rows with almost no detail (ignored when voting), and noise tolerant
-/// luminance `features`. The right edge is left out so overlay scrollbars don't interfere.
+/// exact `hashes`, `flat` rows with almost no detail, and luminance `gradients` that tolerate
+/// re-rendering. Blank areas have no gradient, so they never count as evidence of a match.
+/// The right edge is left out so overlay scrollbars don't interfere.
 struct FrameSignature {
-    static let binCount = 32
+    /// Columns are grouped into zones that are judged separately, so a sidebar or a video
+    /// can disagree with the rest of the page.
+    static let zoneCount = 8
+    static let binsPerZone = 8
+    /// Horizontal then vertical gradients of one zone.
+    static let zoneStride = 2 * binsPerZone
+    static let rowStride = zoneCount * zoneStride
 
     let height: Int
     let hashes: [UInt64]
     let flat: [Bool]
-    let features: [UInt8]
+    /// `height * rowStride` values, zone by zone.
+    var gradients: [Int8]
+    /// Sum of absolute gradients per row and zone; 0 where a row merely continues the one above,
+    /// like the side of a box, which looks the same at any offset.
+    var energy: [Int32]
 
     init(_ bitmap: Bitmap) {
-        let width = bitmap.width, height = bitmap.height
+        self = bitmap.withPixelView { FrameSignature($0) }
+    }
+
+    init(_ view: PixelView) {
+        let width = view.width, height = view.height
         self.height = height
 
         var left = min(8, width / 20)
@@ -21,64 +36,79 @@ struct FrameSignature {
         let usable = max(1, width - left - right)
         let step = max(1, usable / 512)
         let samples = max(1, usable / step)
-        let bins = FrameSignature.binCount
+
+        let zones = Self.zoneCount, perZone = Self.binsPerZone
+        let columns = zones * perZone + 1 // one more than the gradients between them
+        let starts = (0..<columns).map { $0 * samples / columns }
+        let ends = (0..<columns).map { max(starts[$0] + 1, ($0 + 1) * samples / columns) }
 
         var hashes = [UInt64](repeating: 0, count: height)
         var flat = [Bool](repeating: true, count: height)
-        var features = [UInt8](repeating: 0, count: height * bins)
+        var gradients = [Int8](repeating: 0, count: height * Self.rowStride)
+        var energy = [Int32](repeating: 0, count: height * zones)
+        var luminance = [Int32](repeating: 0, count: samples)
+        var current = [Int32](repeating: 0, count: columns)
+        var above = [Int32](repeating: 0, count: columns)
 
-        // Precompute which bin every sample falls into.
-        var binOf = [Int](repeating: 0, count: samples)
-        var binCounts = [Int](repeating: 0, count: bins)
-        for i in 0..<samples {
-            let b = min(bins - 1, i * bins / samples)
-            binOf[i] = b
-            binCounts[b] += 1
-        }
+        for y in 0..<height {
+            let row = (view.base + y * view.bytesPerRow).assumingMemoryBound(to: UInt8.self)
+            var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+            var low: Int32 = 255, high: Int32 = 0
+            for i in 0..<samples {
+                let p = row + (left + i * step) * 4
+                let blue = Int32(p[0]), green = Int32(p[1]), red = Int32(p[2])
+                let packed = UInt64((blue >> 3) | ((green >> 3) << 5) | ((red >> 3) << 10))
+                hash = (hash ^ packed) &* 0x0000_0100_0000_01b3
+                let value = (red * 77 + green * 150 + blue * 29) >> 8
+                low = min(low, value)
+                high = max(high, value)
+                luminance[i] = value
+            }
+            hashes[y] = hash
+            flat[y] = high - low < 10
 
-        bitmap.pixels.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            var sums = [Int](repeating: 0, count: bins)
-            for y in 0..<height {
-                let row = base + y * bitmap.bytesPerRow
-                var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-                var minL = 255, maxL = 0
-                for b in 0..<bins { sums[b] = 0 }
-                for i in 0..<samples {
-                    let p = row + (left + i * step) * 4
-                    let bl = Int(p[0]), g = Int(p[1]), r = Int(p[2])
-                    let packed = UInt64((bl >> 3) | ((g >> 3) << 5) | ((r >> 3) << 10))
-                    hash = (hash ^ packed) &* 0x0000_0100_0000_01b3
-                    let lum = (r * 77 + g * 150 + bl * 29) >> 8
-                    if lum < minL { minL = lum }
-                    if lum > maxL { maxL = lum }
-                    sums[binOf[i]] += lum
+            swap(&current, &above)
+            for c in 0..<columns {
+                var sum: Int32 = 0
+                for i in starts[c]..<ends[c] { sum += luminance[i] }
+                current[c] = sum / Int32(ends[c] - starts[c])
+            }
+            for zone in 0..<zones {
+                let base = y * Self.rowStride + zone * Self.zoneStride
+                var total: Int32 = 0, change: Int32 = 0
+                for k in 0..<perZone {
+                    let c = zone * perZone + k
+                    let across = Self.gradient(current[c + 1] - current[c])
+                    let down = y > 0 ? Self.gradient(current[c] - above[c]) : 0
+                    gradients[base + k] = Int8(across)
+                    gradients[base + perZone + k] = Int8(down)
+                    total += abs(across) + abs(down)
+                    change += abs(down)
                 }
-                hashes[y] = hash
-                flat[y] = maxL - minL < 10
-                let f = y * bins
-                for b in 0..<bins {
-                    features[f + b] = UInt8(sums[b] / max(1, binCounts[b]))
-                }
+                energy[y * zones + zone] = change > 0 ? total : 0
             }
         }
 
         self.hashes = hashes
         self.flat = flat
-        self.features = features
+        self.gradients = gradients
+        self.energy = energy
     }
 
-    /// Sum of absolute differences between the feature vectors of two rows.
-    @inline(__always)
-    func featureDistance(row a: Int, to other: FrameSignature, row b: Int) -> Int {
-        let bins = FrameSignature.binCount
-        var total = 0
-        features.withUnsafeBufferPointer { fa in
-            other.features.withUnsafeBufferPointer { fb in
-                let pa = fa.baseAddress! + a * bins, pb = fb.baseAddress! + b * bins
-                for k in 0..<bins { total += abs(Int(pa[k]) - Int(pb[k])) }
-            }
+    /// 0 (same detail) to 1 (unrelated) between two rows. Blank rows are unrelated to anything.
+    func difference(row a: Int, to other: FrameSignature, row b: Int) -> Double {
+        var difference = 0, total = 0
+        for k in 0..<Self.rowStride {
+            let p = Int(gradients[a * Self.rowStride + k]), q = Int(other.gradients[b * Self.rowStride + k])
+            difference += abs(p - q)
+            total += abs(p) + abs(q)
         }
-        return total
+        return total >= 16 ? Double(difference) / Double(total) : 1
+    }
+
+    /// Differences of a single level are dithering, not detail.
+    @inline(__always)
+    private static func gradient(_ difference: Int32) -> Int32 {
+        abs(difference) < 2 ? 0 : max(-127, min(127, difference))
     }
 }

@@ -144,6 +144,25 @@ struct ScrollStitcherTests {
         #expect(stitcher.makeBitmap()! == doc.rows(0..<800))
     }
 
+    /// Mostly blank frames look alike on average, which must not be enough for a match.
+    @Test func declinesASparsePageThatScrolledTooFar() {
+        let doc = makePage(.list, width: 400, height: 3000, seed: 77, fontSize: 14)
+        let stitcher = ScrollStitcher()
+        stitcher.add(doc.rows(0..<400))
+        #expect(stitcher.add(doc.rows(1500..<1900)) == .lostTrack)
+        #expect(stitcher.add(doc.rows(0..<400)) == .unchanged)
+        #expect(stitcher.add(doc.rows(100..<500)) == .scrolled(delta: 100, appended: 100))
+        #expect(stitcher.makeBitmap()! == doc.rows(0..<500))
+    }
+
+    @Test func identicalRowsAreAmbiguous() {
+        let doc = makePage(.identical, width: 400, height: 3000, seed: 1, fontSize: 14)
+        let stitcher = ScrollStitcher()
+        stitcher.add(doc.rows(600..<1000))
+        #expect(stitcher.add(doc.rows(630..<1030)) == .ambiguous)
+        #expect(stitcher.outputHeight == 400)
+    }
+
     @Test func toleratesRenderingNoise() {
         let doc = makeDocument(width: width, height: 2500, seed: 5)
         let stitcher = ScrollStitcher()
@@ -151,7 +170,9 @@ struct ScrollStitcherTests {
         for (i, offset) in offsets.enumerated() {
             let f = addNoise(frame(doc, offset: offset, height: viewport), amplitude: 4, seed: UInt64(i + 1))
             let outcome = stitcher.add(f)
-            if i > 0 { #expect(outcome == .scrolled(delta: offset - offsets[i - 1], appended: offset - offsets[i - 1])) }
+            // Rows that might belong to a bar can be added a frame later, so only the distance is exact.
+            if i > 0, case .scrolled(let delta, _) = outcome { #expect(delta == offset - offsets[i - 1]) }
+            #expect(stitcher.outputHeight == offset + viewport, "frame \(i): \(outcome)")
         }
         let result = stitcher.makeBitmap()!
         #expect(result.height == 1500 + viewport)

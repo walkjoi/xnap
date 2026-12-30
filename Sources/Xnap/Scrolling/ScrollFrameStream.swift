@@ -8,10 +8,13 @@ import ScreenCaptureKit
 final class ScrollFrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
     private let queue: DispatchQueue
-    private let onFrame: (Bitmap) -> Void
+    private let onFrame: (PixelView, Double) -> Void
+    private var configuration: SCStreamConfiguration?
     var onStop: ((Error) -> Void)?
 
-    init(queue: DispatchQueue, onFrame: @escaping (Bitmap) -> Void) {
+    /// - Parameter onFrame: receives the frame, only valid during the call, and when it was captured
+    ///   on the host clock.
+    init(queue: DispatchQueue, onFrame: @escaping (PixelView, Double) -> Void) {
         self.queue = queue
         self.onFrame = onFrame
     }
@@ -20,7 +23,7 @@ final class ScrollFrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     ///
     /// Main actor only, like `stop`, so `stream` is touched from one place; frames still arrive on `queue`.
     @MainActor
-    func start(filter: SCContentFilter, sourceRect: CGRect, scale: CGFloat) async throws {
+    func start(filter: SCContentFilter, sourceRect: CGRect, scale: CGFloat, framesPerSecond: Int) async throws {
         let config = SCStreamConfiguration()
         config.sourceRect = sourceRect
         config.width = Int((sourceRect.width * scale).rounded())
@@ -28,7 +31,7 @@ final class ScrollFrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(framesPerSecond))
         config.queueDepth = 5
         config.captureResolution = .best
 
@@ -36,6 +39,14 @@ final class ScrollFrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await stream.startCapture()
         self.stream = stream
+        configuration = config
+    }
+
+    @MainActor
+    func setFrameRate(_ framesPerSecond: Int) {
+        guard let stream, let configuration else { return }
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(framesPerSecond))
+        stream.updateConfiguration(configuration) { _ in } // if it fails, the old rate still works
     }
 
     @MainActor
@@ -56,11 +67,9 @@ final class ScrollFrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let bitmap = Bitmap(width: CVPixelBufferGetWidth(pixelBuffer),
-                            height: CVPixelBufferGetHeight(pixelBuffer),
-                            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-                            base: base)
-        onFrame(bitmap)
+        onFrame(PixelView(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer),
+                          bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer), base: base),
+                sampleBuffer.presentationTimeStamp.seconds)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -74,21 +83,37 @@ final class StitchingPipeline: @unchecked Sendable {
         let outcome: ScrollStitcher.Outcome
         let height: Int
         let offset: Int
+        /// Rows between the fixed bars.
+        let bandHeight: Int
+        let capturedAt: Double
         let preview: CGImage?
+        /// Set when frames take too long to process at the current rate.
+        let slowerRate: Int?
     }
 
     let queue = DispatchQueue(label: "app.xnap.stitching", qos: .userInitiated)
     private let stitcher: ScrollStitcher
     private var lastPreview: CFAbsoluteTime = 0
+    private var rate: CaptureRate
+    let initialRate: Int
+    #if DEBUG
+    private let recorder = FrameRecorder()
+    #endif
     private let onProgress: @MainActor (Progress) -> Void
 
-    init(maxHeight: Int, onProgress: @escaping @MainActor (Progress) -> Void) {
+    init(maxHeight: Int, framePixels: Int, onProgress: @escaping @MainActor (Progress) -> Void) {
         stitcher = ScrollStitcher(configuration: .init(maxOutputHeight: maxHeight))
+        rate = CaptureRate(pixels: framePixels)
+        initialRate = rate.framesPerSecond
         self.onProgress = onProgress
     }
 
     /// Must be called on `queue` (the stream delivers frames there).
-    func process(_ frame: Bitmap) {
+    func process(_ frame: PixelView, capturedAt: Double) {
+        #if DEBUG
+        recorder?.record(frame)
+        #endif
+        let start = CFAbsoluteTimeGetCurrent()
         let outcome = stitcher.add(frame)
         let now = CFAbsoluteTimeGetCurrent()
         var preview: CGImage?
@@ -103,7 +128,10 @@ final class StitchingPipeline: @unchecked Sendable {
             preview = stitcher.makeTailPreview(width: 112, height: 144)
         }
         let progress = Progress(outcome: outcome, height: stitcher.outputHeight,
-                                offset: stitcher.currentOffset, preview: preview)
+                                offset: stitcher.currentOffset,
+                                bandHeight: stitcher.frameHeight - (stitcher.fixedTop ?? 0) - (stitcher.fixedBottom ?? 0),
+                                capturedAt: capturedAt, preview: preview,
+                                slowerRate: rate.record(CFAbsoluteTimeGetCurrent() - start))
         let handler = onProgress
         DispatchQueue.main.async { MainActor.assumeIsolated { handler(progress) } }
     }

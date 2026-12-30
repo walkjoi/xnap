@@ -31,9 +31,9 @@ final class Preferences: ObservableObject {
         case gentle, normal, fast
         var id: String { rawValue }
         var title: String { rawValue.capitalized }
-        /// Fraction of the region height scrolled per step, and pause between steps.
-        var stepFraction: CGFloat { switch self { case .gentle: 0.25; case .normal: 0.4; case .fast: 0.6 } }
-        var interval: Duration { switch self { case .gentle: .milliseconds(260); case .normal: .milliseconds(180); case .fast: .milliseconds(120) } }
+        /// Share of the scrolling rows moved per step, and the pause between steps in seconds.
+        var stepFraction: Double { switch self { case .gentle: 0.25; case .normal: 0.4; case .fast: 0.5 } }
+        var pause: Double { switch self { case .gentle: 0.2; case .normal: 0.06; case .fast: 0 } }
     }
 
     private let defaults = UserDefaults.standard

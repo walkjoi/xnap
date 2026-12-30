@@ -57,16 +57,19 @@ Xnap is a menu bar screenshot app for macOS 14+. It has three promises:
 - After you pick a region, a click-through window dims the rest of the screen and draws a
   marching-ants border. A non-activating HUD sits beside the region. Focus goes back to the
   captured app, so your trackpad, mouse wheel, Page Down and Space all keep working normally.
-- An `SCStream` captures only that rectangle (`sourceRect`) at native resolution and 20 fps,
+- An `SCStream` captures only that rectangle (`sourceRect`) at native resolution and 60 fps
+  (30 or 20 for very large regions, or if frames take too long to process),
   in sRGB BGRA, with the cursor hidden. Only frames whose content changed are delivered.
   Xnap's own windows are excluded, so the HUD and border never end up in the image.
 - ⏎ (or pressing the shortcut again) finishes and ⎋ cancels. Both are temporary hotkeys, so
   they work while the other app has focus.
 - **Auto-Scroll** (optional, needs Accessibility) posts continuous pixel scroll events, the way a
-  trackpad does, at the pointer. It waits for the frame that shows the new position, works
-  out the scroll direction from the first move, halves its step if an app scrolls further than
-  asked, and stops by itself after three steps with no movement (the end of the page). If you
-  move the pointer out of the region, it pauses.
+  trackpad does, at the pointer. `AutoScrollController` (in `XnapCore`, no I/O) decides each step:
+  start with a small probe to learn the direction and how far the app moves per event, then send
+  one step at a time and wait for the page to settle. A step that ends somewhere unrecognisable is
+  taken back and retried at half the size. After five steps without movement, with growing pauses
+  (about 5 s, so slow pages can load), it counts as the end. If you move the pointer out of the
+  region, it pauses.
 
 ### Stitching algorithm (`ScrollStitcher`)
 
@@ -74,45 +77,58 @@ The page being scrolled is modelled as a _document_. Frame _k_ shows document ro
 `[offset_k, offset_k + H)`, except for rows fixed on screen: sticky headers at the top
 (`fixedTop`) and toolbars or footers at the bottom (`fixedBottom`).
 
-1. **Row signatures** (`FrameSignature`). For each pixel row:
-   - an exact hash (colors quantized to 5 bits, about 512 sampled columns),
-   - a "flat" flag for rows with almost no detail, like a blank background,
-   - 32 average-luminance bins, a descriptor that tolerates noise.
+The rule behind every step: **a frame that can't be placed beyond doubt is declined.** A declined
+frame costs a moment; a wrong one corrupts the image without anyone noticing.
 
-   The right edge is left out, so overlay scrollbars that move while you scroll don't disturb matching.
+1. **Row signatures** (`FrameSignature`). For each pixel row: an exact hash (colors quantized to
+   5 bits, about 512 sampled columns), a "flat" flag for rows with almost no detail, and
+   horizontal and vertical luminance gradients in 8 zones of 8 bins. Blank areas have no gradient,
+   so they never count as evidence. The right edge (up to 48 px) is left out, so overlay
+   scrollbars don't disturb matching.
+2. **Exact match** (`ShiftEstimator`). Rows that occur once in both frames pin the offset, if at
+   least 80% of them agree and at least 95% of all detailed rows in the overlap are identical.
+3. **What moved?** Zones that stayed in place, such as a sidebar, are left out. If only a narrow
+   part moved beside content that didn't, it isn't the page. Once the page has moved, its zones
+   are remembered.
+4. **Search** for content that doesn't re-render identically (fractional scroll positions, video).
+   Every offset with at least 8% overlap is scored by comparing gradients in blocks of 64 rows
+   per zone. Each block's difference is capped, so a video can't outvote the rest.
+5. **Reasons to decline** a good-looking offset: another offset scores almost as well (repeating
+   rows); a small overlap shows only one line of text, which may well occur twice; or one narrow
+   column disagrees everywhere while the others agree (rows that differ only in a number).
+6. **Keyframes.** Frames are compared with a keyframe that is replaced when a match is exact or the
+   page has moved a quarter of a frame, so rounding fractions of a pixel doesn't add up. If the
+   keyframe no longer overlaps, the latest placed frame is tried.
+7. **Bars** at the top and bottom are measured at each movement: rows that stayed although the page
+   moved, up to 40% of the height each. They may appear, grow, shrink or change slightly. If a
+   bottom bar grows, the rows it covers are withdrawn and taken from a later frame. If content
+   passed behind a top bar without being seen, the frame is declined rather than leaving a gap.
+8. **Appending.** Only rows beyond what's already committed are added, so scrolling back up and
+   down again is harmless. The footer is added once, at the end.
+9. **Lost track.** A frame that can't be placed is also looked up among all captured rows
+   (`CapturedRows`), so scrolling back to any part of the capture rejoins it. The HUD asks for that
+   if it lasts longer than 0.3 s.
 
-2. **Offset voting.** Every detailed row of the new frame votes for the offsets where an identical
-   row exists in the previous frame. Rows that repeat more than 4 times are ignored, as are
-   offsets whose overlap would be too small. The top candidates are **verified**: at least 60% of
-   the detailed overlapping rows must match exactly.
-3. **In-place changes.** Hover effects and blinking carets change the frame without moving it. If
-   80% or more of the rows are unchanged in place, the frame counts as "unchanged". It becomes the
-   new reference but contributes nothing.
-4. **Fallback search** for content that doesn't re-render pixel-identically (fractional scroll
-   positions, animations). An exhaustive search over offsets minimizes the mean feature distance,
-   with early exit. It includes offset 0, so noise without movement stays "unchanged".
-5. **Fixed regions** are decided at the first real movement. They are the leading and trailing
-   rows that stayed identical in place, each capped at 40% of the frame height. Only the band
-   between them is matched and appended.
-6. **Appending.** Only rows beyond what's already committed are added, so scrolling back up
-   and down again is harmless. The footer is added once at the end, taken from the frame
-   scrolled furthest down. If the footer estimate is too generous (for example, blank space at
-   the bottom), the output is still continuous, because the band is appended row by row up to
-   exactly where the footer starts.
-7. **Lost track.** If a frame has no overlap with the previous one (you scrolled too far between
-   frames), the frame is rejected and the reference is kept. The HUD asks you to scroll back a
-   little, and stitching resumes once the frames overlap again. A mismatched frame is never
-   glued on, so jumps can't corrupt the image.
+Cost at 1600×1800 px in release builds: about 2 ms per frame, 8 ms if it can't be placed. At
+5120×2880 px, about 30 ms if it can't be placed. Memory holds the appended slices, their row
+hashes and two reference signatures. The height limit defaults to 30,000 px.
 
-Cost: about 2 ms per frame for a 1600×1800 px (Retina) region in release builds, and about 5 ms
-when the fallback search runs. Both are far below the 50 ms available per frame at 20 fps. Memory
-holds only the appended slices and one reference signature. The height limit defaults to
-30,000 px.
+**Known limits**
+- Identical rows, or rows that differ only in the rightmost 48 px, can't be told apart. Xnap declines.
+- Very small regions, and movements of more than about three quarters of the region, are declined
+  more often, because too little is shared to be sure.
+- A sidebar scrolling alone beside an almost empty page can, rarely, be taken for the page. Select
+  only the part that scrolls.
+- A blank viewport can't be matched. Horizontal scrolling isn't supported. Capture starts at the
+  position shown when you begin; scroll to the top first if you want the whole page.
 
-**Known limits:** a viewport that is entirely blank (a long empty gap) can't be matched, because
-nothing moves visibly. Content that changes while you scroll, such as carousels or video, can
-cause brief "lost track" warnings. Horizontal scrolling isn't supported. Capture starts at the
-position shown when you begin; scroll to the top first if you want the whole page.
+### Testing it
+
+`make verify` runs generated pages through a matrix of layouts, movements and region sizes, and whole
+captures whose result must equal the source page. `XNAP_SEEDS=1,2,3 make verify` uses other pages. To
+look into a problem with a real app, run a debug build with `XNAP_RECORD_FRAMES=1`; it saves the frames
+to `Pictures/Xnap/`. Then run `XNAP_REPLAY_DIR=<folder> swift test --filter Replay`. Recordings show
+whatever was on screen, so don't commit them.
 
 ## Editor
 
